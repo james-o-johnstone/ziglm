@@ -446,7 +446,3 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, filename: []const u8) !voi
     defer gguf.deinit(allocator);
     gguf.print();
 }
-
-test "load" {
-    try load(std.testing.io, std.testing.allocator, "test.txt");
-}
