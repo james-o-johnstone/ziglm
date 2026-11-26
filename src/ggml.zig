@@ -50,80 +50,143 @@ test "traits" {
     try std.testing.expectEqual(210, traits(.GGML_TYPE_Q6_K).type_size);
 }
 
-pub fn matmul(dst: []f32, a: []const f32, a_dims: []const u64, b: []const f32, b_dims: []const u64) !void {
-    // ggml tensor data is stored in row-major order (rows contiguous) = [y][x]
+pub fn matmul(c: []f32, a: []const f32, a_dims: []const u64, bt: []const f32, bt_dims: []const u64) !void {
+    // ggml tensor data is stored in row-major order (rows contiguous) = [rows][cols]
     // ggml shape is stored in the opposite order (inner most first)
-    // dimensions = [x][y]
-    // to calculate float at [y][x]
+    // dimensions = [cols][rows]
+    // to calculate float at [row][col]
     // cols = dimension[0]; rows = dimension[1]
-    // data[y][x] = data[cols*y + x]
-    if (a_dims[0] != b_dims[0]) return error.ShapeMismatch;
+    // data[row][col] = data[cols*row + col]
+    if (a_dims[0] != bt_dims[0]) return error.ShapeMismatch;
 
-    //A   : y × x      (ggml shape {x, y})
-    //B   : z × x      (ggml shape {x, z})
-    //dst : z × y      (ggml shape {y, z})
-    //dst = B · Aᵀ  =  (z×x)·(x×y) = z×y
-    const x = a_dims[0];
-    const y = a_dims[1];
-    const z = b_dims[1];
-    if (a.len != x * y or b.len != x * z or dst.len != y * z) return error.ShapeMismatch;
+    //A  : m × n      (ggml shape {n, m})
+    //Bt : p × n      (ggml shape {n, p})   B transposed, so each row of Bt is a column of B
+    //C  : m × p      (ggml shape {p, m})
+    //C = A · B = A · Btᵀ = (m×n)·(n×p) = m×p
+    const n = a_dims[0];
+    const m = a_dims[1];
+    const p = bt_dims[1];
+    if (a.len != n * m or bt.len != n * p or c.len != m * p) return error.ShapeMismatch;
 
     var sum: f32 = 0;
-    for (0..z) |i| {
-        for (0..y) |j| {
+    for (0..m) |i| { // row of A (and of C)
+        for (0..p) |j| { // row of Bt (column of B and of C)
             sum = 0;
-            for (0..x) |k| {
-                // dst[i][j] = Σ_k  B[i][k] · A[j][k]
-                sum += b[i * x + k] * a[j * x + k];
+            for (0..n) |k| { // walk along row i of A and row j of Bt
+                // C[i][j] = Σ_k  A[i][k] · Bt[j][k]
+                sum += a[n * i + k] * bt[n * j + k];
             }
-            // dst[i][j] = dst[i*y + j]
-            dst[i * y + j] = sum;
+            // C[i][j] = c[p*i + j]
+            c[p * i + j] = sum;
         }
     }
 }
 
+pub fn matmul_simd(c: []f32, a: []const f32, a_dims: []const u64, bt: []const f32, bt_dims: []const u64) !void {
+    if (a_dims[0] != bt_dims[0]) return error.ShapeMismatch;
+
+    const n = a_dims[0];
+    const m = a_dims[1];
+    const p = bt_dims[1];
+    if (a.len != n * m or bt.len != n * p or c.len != m * p) return error.ShapeMismatch;
+
+    const len = std.simd.suggestVectorLength(f32) orelse 4; // native vector width for target
+    for (0..m) |i| { // row of A (and of C)
+        for (0..p) |j| { // row of Bt (column of B and of C)
+            var acc: @Vector(len, f32) = @splat(0);
+            // accumulate over fixed chunks
+            var k: usize = 0;
+            while (k + len <= n) : (k += len) {
+                const a_chunk: @Vector(len, f32) = a[n * i + k ..][0..len].*;
+                const b_chunk: @Vector(len, f32) = bt[n * j + k ..][0..len].*;
+                acc += a_chunk * b_chunk;
+            }
+            var sum = @reduce(.Add, acc);
+            // remaining elements that don't fill a whole chunk
+            while (k < n) : (k += 1) {
+                sum += a[n * i + k] * bt[n * j + k];
+            }
+            c[p * i + j] = sum;
+        }
+    }
+}
+
+pub fn transpose(dst: []f32, src: []const f32, cols: usize, rows: usize) void {
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            dst[c * rows + r] = src[r * cols + c];
+        }
+    }
+}
+
+const matmul_impls = .{ matmul, matmul_simd };
+
 test "matmul 2x3 by 3x2" {
-    const a = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const b = [_]f32{ 7, 9, 11, 8, 10, 12 };
-    var dst = [_]f32{0} ** 4;
+    const a = [_]f32{ 7, 9, 11, 8, 10, 12 };
+    const bt = [_]f32{ 1, 2, 3, 4, 5, 6 };
 
-    try matmul(&dst, &a, &.{ 3, 2 }, &b, &.{ 3, 2 });
-
-    try std.testing.expectEqualSlices(f32, &.{ 58, 139, 64, 154 }, &dst);
+    inline for (matmul_impls) |matmul_fn| {
+        var c = [_]f32{0} ** 4;
+        try matmul_fn(&c, &a, &.{ 3, 2 }, &bt, &.{ 3, 2 });
+        try std.testing.expectEqualSlices(f32, &.{ 58, 139, 64, 154 }, &c);
+    }
 }
 
 test "matmul with identity returns the other operand" {
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     const identity = [_]f32{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-    const m = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-    var dst = [_]f32{0} ** 9;
 
-    try matmul(&dst, &identity, &.{ 3, 3 }, &m, &.{ 3, 3 });
-
-    try std.testing.expectEqualSlices(f32, &m, &dst);
+    inline for (matmul_impls) |matmul_fn| {
+        var c = [_]f32{0} ** 9;
+        try matmul_fn(&c, &a, &.{ 3, 3 }, &identity, &.{ 3, 3 });
+        try std.testing.expectEqualSlices(f32, &a, &c);
+    }
 }
 
-test "matmul non-square output is b rows of a rows" {
-    const a = [_]f32{ 1, 1, 2, 2, 3, 3, 4, 4 };
-    const b = [_]f32{ 1, 1, 10, 10 };
-    var dst = [_]f32{0} ** 8;
+test "matmul non-square output is m rows of p" {
+    const a = [_]f32{ 1, 1, 10, 10 };
+    const bt = [_]f32{ 1, 1, 2, 2, 3, 3, 4, 4 };
 
-    try matmul(&dst, &a, &.{ 2, 4 }, &b, &.{ 2, 2 });
-
-    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 20, 40, 60, 80 }, &dst);
+    inline for (matmul_impls) |matmul_fn| {
+        var c = [_]f32{0} ** 8;
+        try matmul_fn(&c, &a, &.{ 2, 2 }, &bt, &.{ 2, 4 });
+        try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 20, 40, 60, 80 }, &c);
+    }
 }
 
-test "matmul rejects mismatched contraction dimension" {
+test "matmul rejects mismatched shared dimension" {
     const a = [_]f32{0} ** 6;
-    const b = [_]f32{0} ** 4;
-    var dst = [_]f32{0} ** 4;
+    const bt = [_]f32{0} ** 4;
 
-    try std.testing.expectError(error.ShapeMismatch, matmul(&dst, &a, &.{ 3, 2 }, &b, &.{ 2, 2 }));
+    inline for (matmul_impls) |matmul_fn| {
+        var c = [_]f32{0} ** 4;
+        try std.testing.expectError(error.ShapeMismatch, matmul_fn(&c, &a, &.{ 3, 2 }, &bt, &.{ 2, 2 }));
+    }
 }
 
-test "matmul rejects wrongly sized destination" {
+test "matmul rejects wrongly sized output" {
     const a = [_]f32{0} ** 6;
-    const b = [_]f32{0} ** 6;
-    var dst = [_]f32{0} ** 9;
+    const bt = [_]f32{0} ** 6;
 
-    try std.testing.expectError(error.ShapeMismatch, matmul(&dst, &a, &.{ 3, 2 }, &b, &.{ 3, 2 }));
+    inline for (matmul_impls) |matmul_fn| {
+        var c = [_]f32{0} ** 9;
+        try std.testing.expectError(error.ShapeMismatch, matmul_fn(&c, &a, &.{ 3, 2 }, &bt, &.{ 3, 2 }));
+    }
+}
+
+test "matmul_simd matches matmul when shared dimension is not a multiple of the vector width" {
+    const n = 19;
+    const m = 3;
+    const p = 2;
+    var a: [n * m]f32 = undefined;
+    var bt: [n * p]f32 = undefined;
+    for (&a, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 7)) - 3;
+    for (&bt, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx % 5)) * 0.5;
+
+    var expected = [_]f32{0} ** (m * p);
+    var actual = [_]f32{0} ** (m * p);
+    try matmul(&expected, &a, &.{ n, m }, &bt, &.{ n, p });
+    try matmul_simd(&actual, &a, &.{ n, m }, &bt, &.{ n, p });
+
+    try std.testing.expectEqualSlices(f32, &expected, &actual);
 }
