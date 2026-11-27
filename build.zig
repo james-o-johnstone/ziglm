@@ -28,6 +28,8 @@ pub fn build(b: *std.Build) void {
     // to our consumers. We must give it a name because a Zig package can expose
     // multiple modules and consumers will need to be able to specify which
     // module they want to access.
+    const ggml_prefix = b.option([]const u8, "ggml-prefix", "Install prefix of ggml (default: deps/ggml)") orelse "deps/ggml";
+
     const mod = b.addModule("ziglm", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
@@ -87,6 +89,8 @@ pub fn build(b: *std.Build) void {
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
+    linkGgml(b, exe.root_module, ggml_prefix);
+
     b.installArtifact(exe);
 
     // This creates a top level step. Top level steps have a name and can be
@@ -146,12 +150,24 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
         }),
     });
+    linkGgml(b, bench_exe.root_module, ggml_prefix);
     const bench_step = b.step("bench", "Run matmul benchmarks");
     bench_step.dependOn(&b.addRunArtifact(bench_exe).step);
+
+    const ggml_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ggml.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    linkGgml(b, ggml_tests.root_module, ggml_prefix);
+    const run_ggml_tests = b.addRunArtifact(ggml_tests);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_ggml_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
@@ -164,4 +180,16 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+fn linkGgml(b: *std.Build, module: *std.Build.Module, prefix: []const u8) void {
+    const root = b.pathFromRoot(prefix);
+    const lib_dir = std.Build.LazyPath{ .cwd_relative = b.fmt("{s}/lib", .{root}) };
+    module.link_libc = true;
+    module.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{root}) });
+    module.addLibraryPath(lib_dir);
+    module.addRPath(lib_dir);
+    module.linkSystemLibrary("ggml", .{ .use_pkg_config = .no });
+    module.linkSystemLibrary("ggml-base", .{ .use_pkg_config = .no });
+    module.linkSystemLibrary("ggml-cpu", .{ .use_pkg_config = .no });
 }

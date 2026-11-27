@@ -29,6 +29,18 @@ pub fn main(init: std.process.Init) !void {
     std.mem.doNotOptimizeAway(out);
     const matmul_simd_ms = start.untilNow(io, .real).toMilliseconds();
 
+    start = std.Io.Timestamp.now(io, .real);
+    try ggml.matmul_simd_acc4(out, a, &.{ N, N }, b, &.{ N, N });
+    std.mem.doNotOptimizeAway(out);
+    const matmul_simd_acc4_ms = start.untilNow(io, .real).toMilliseconds();
+
+    start = std.Io.Timestamp.now(io, .real);
+    try ggml.matmul_ggml(out, a, &.{ N, N }, b, &.{ N, N });
+    std.mem.doNotOptimizeAway(out);
+    const matmul_ggml_ms = start.untilNow(io, .real).toMilliseconds();
+
     std.debug.print("matmul time: {d:.2} ms\n", .{@as(f64, @floatFromInt(matmul_ms))});
     std.debug.print("SIMD time: {d:.2} ms\n", .{@as(f64, @floatFromInt(matmul_simd_ms))});
+    std.debug.print("SIMD 4 acc time: {d:.2} ms\n", .{@as(f64, @floatFromInt(matmul_simd_acc4_ms))});
+    std.debug.print("ggml time: {d:.2} ms\n", .{@as(f64, @floatFromInt(matmul_ggml_ms))});
 }
