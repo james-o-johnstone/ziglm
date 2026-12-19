@@ -1,5 +1,6 @@
 const std = @import("std");
 const ggml = @import("ggml.zig");
+const tokenizer_mod = @import("tokenizer.zig");
 
 const MAX_KEY_LEN = 65535;
 const MAX_TENSOR_NAME_LEN = 64;
@@ -257,6 +258,34 @@ const GgufMetadataValue = union(GgufMetadataValueType) {
             else => {},
         }
     }
+
+    fn print(self: GgufMetadataValue) void {
+        const preview_len: usize = 8;
+        switch (self) {
+            .GGUF_METADATA_VALUE_TYPE_UINT8 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_INT8 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_UINT16 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_INT16 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_UINT32 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_INT32 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_UINT64 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_INT64 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_FLOAT32 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_FLOAT64 => |v| std.debug.print("{d}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_BOOL => |v| std.debug.print("{}", .{v}),
+            .GGUF_METADATA_VALUE_TYPE_STRING => |v| std.debug.print("\"{s}\"", .{v.data}),
+            .GGUF_METADATA_VALUE_TYPE_ARRAY => |arr| {
+                const n = @min(arr.array.len, preview_len);
+                std.debug.print("array[{d}] = [", .{arr.len});
+                for (arr.array[0..n], 0..) |item, i| {
+                    if (i != 0) std.debug.print(", ", .{});
+                    item.print();
+                }
+                if (arr.array.len > preview_len) std.debug.print(", ...", .{});
+                std.debug.print("]", .{});
+            },
+        }
+    }
 };
 // zig fmt: on
 
@@ -289,6 +318,40 @@ const GgufMetadataKvT = struct {
     }
 };
 
+fn loadTokenizer(metadata: std.StringHashMap(GgufMetadataKvT), allocator: std.mem.Allocator) !tokenizer_mod.Tokenizer {
+    const tokens_arr = metadata.get("tokenizer.ggml.tokens").?.value.GGUF_METADATA_VALUE_TYPE_ARRAY;
+    const tokens = try allocator.alloc([]const u8, tokens_arr.array.len);
+    errdefer allocator.free(tokens);
+    for (tokens_arr.array, tokens) |item, *dst| {
+        dst.* = item.GGUF_METADATA_VALUE_TYPE_STRING.data;
+    }
+
+    const token_type_arr = metadata.get("tokenizer.ggml.token_type").?.value.GGUF_METADATA_VALUE_TYPE_ARRAY;
+    const token_type = try allocator.alloc(tokenizer_mod.TokenType, token_type_arr.array.len);
+    errdefer allocator.free(token_type);
+    for (token_type_arr.array, token_type) |item, *dst| {
+        dst.* = @enumFromInt(item.GGUF_METADATA_VALUE_TYPE_INT32);
+    }
+
+    const merges_arr = metadata.get("tokenizer.ggml.merges").?.value.GGUF_METADATA_VALUE_TYPE_ARRAY;
+    const merges = try allocator.alloc([]const u8, merges_arr.array.len);
+    errdefer allocator.free(merges);
+    for (merges_arr.array, merges) |item, *dst| {
+        dst.* = item.GGUF_METADATA_VALUE_TYPE_STRING.data;
+    }
+
+    return tokenizer_mod.Tokenizer.init(
+        allocator,
+        metadata.get("tokenizer.ggml.model").?.value.GGUF_METADATA_VALUE_TYPE_STRING.data,
+        tokens,
+        token_type,
+        merges,
+        metadata.get("tokenizer.ggml.bos_token_id").?.value.GGUF_METADATA_VALUE_TYPE_UINT32,
+        metadata.get("tokenizer.ggml.eos_token_id").?.value.GGUF_METADATA_VALUE_TYPE_UINT32,
+        metadata.get("tokenizer.ggml.unknown_token_id").?.value.GGUF_METADATA_VALUE_TYPE_UINT32,
+    );
+}
+
 const Gguf = struct {
     const MAGIC = "GGUF";
     const VERSION = 3;
@@ -299,6 +362,7 @@ const Gguf = struct {
     metadata_kv_count: u64,
     metadata: std.StringHashMap(GgufMetadataKvT),
     tensors: std.ArrayList(Tensor),
+    tokenizer: tokenizer_mod.Tokenizer,
 
     fn initFromMmap(allocator: std.mem.Allocator, memory: []const u8) !Gguf {
         var r = std.Io.Reader.fixed(memory);
@@ -355,7 +419,10 @@ const Gguf = struct {
             tensor.data = memory[start..][0..len];
         }
 
-        return Gguf{ .magic = magic, .version = version, .tensor_count = tensor_count, .metadata_kv_count = metadata_kv_count, .metadata = metadata, .tensors = tensors };
+        var tokenizer = try loadTokenizer(metadata, allocator);
+        errdefer tokenizer.deinit(allocator);
+
+        return Gguf{ .magic = magic, .version = version, .tensor_count = tensor_count, .metadata_kv_count = metadata_kv_count, .metadata = metadata, .tensors = tensors, .tokenizer = tokenizer };
     }
 
     fn initFromFile(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File) !Gguf {
@@ -401,7 +468,10 @@ const Gguf = struct {
             errdefer tensor.deinit(allocator);
             try tensors.append(allocator, tensor);
         }
-        return Gguf{ .magic = magic, .version = version, .tensor_count = tensor_count, .metadata_kv_count = metadata_kv_count, .metadata = metadata, .tensors = tensors };
+        var tokenizer = try loadTokenizer(metadata, allocator);
+        errdefer tokenizer.deinit(allocator);
+
+        return Gguf{ .magic = magic, .version = version, .tensor_count = tensor_count, .metadata_kv_count = metadata_kv_count, .metadata = metadata, .tensors = tensors, .tokenizer = tokenizer };
     }
 
     fn print(self: *Gguf) void {
@@ -409,12 +479,28 @@ const Gguf = struct {
         std.debug.print("Version: {x}\n", .{self.version});
         std.debug.print("Tensor count: {d}\n", .{self.tensor_count});
         std.debug.print("Metadata key-value count: {d}\n", .{self.metadata_kv_count});
+        std.debug.print("Tokenizer model: {s}, tokens: {d}, merges: {d}, bos: {d}, eos: {d}\n", .{
+            self.tokenizer.model,
+            self.tokenizer.tokens.len,
+            self.tokenizer.merges.len,
+            self.tokenizer.bos_token_id,
+            self.tokenizer.eos_token_id,
+        });
+        var it = self.metadata.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (!std.mem.startsWith(u8, key, "tokenizer.")) continue;
+            std.debug.print("{s}: ", .{key});
+            entry.value_ptr.value.print();
+            std.debug.print("\n", .{});
+        }
         for (self.tensors.items) |tensor| {
             std.debug.print("Tensor: {s}, shape: {any}, type: {s}\n", .{ tensor.name.data, tensor.dimensions, @tagName(tensor.type) });
         }
     }
 
     pub fn deinit(self: *Gguf, allocator: std.mem.Allocator) void {
+        self.tokenizer.deinit(allocator);
         var it = self.metadata.iterator();
         while (it.next()) |entry| {
             entry.value_ptr.*.deinit(allocator);

@@ -164,7 +164,17 @@ pub fn build(b: *std.Build) void {
     linkGgml(b, ggml_tests.root_module, ggml_prefix);
     const run_ggml_tests = b.addRunArtifact(ggml_tests);
 
+    const tokenizer_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tokenizer.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_tokenizer_tests = b.addRunArtifact(tokenizer_tests);
+
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_tokenizer_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_ggml_tests.step);
